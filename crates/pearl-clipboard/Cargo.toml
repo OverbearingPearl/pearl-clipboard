@@ -1,0 +1,14 @@
+[package]
+name = "pearl-clipboard"
+description = "One system clipboard for words and pixels, on each of the three platforms."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["cli", "clipboard", "multimodal"]
+categories = ["command-line-utilities"]
+
+[dependencies]
