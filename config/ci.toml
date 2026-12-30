@@ -4,7 +4,7 @@
 
 crate-prefix = "pearl"
 main-crate = "pearl-clipboard"
-msrv = "1.89"
+msrv = "1.101"
 
 [layers]
 order = ["adapter"]
