@@ -189,13 +189,7 @@ impl Clipboard for SystemClipboard {
         #[cfg(target_os = "macos")]
         let ask = || read("pbpaste", &[], None);
         #[cfg(target_os = "windows")]
-        let ask = || {
-            read(
-                "powershell",
-                &["-NoProfile", "-Command", "Get-Clipboard -Raw"],
-                None,
-            )
-        };
+        let ask = || win::read_text();
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let ask = || {
             read("xclip", &["-selection", "clipboard", "-o"], None)
@@ -209,19 +203,7 @@ impl Clipboard for SystemClipboard {
         #[cfg(target_os = "macos")]
         let ask = || run("pbcopy", &[], Some(words.as_bytes()));
         #[cfg(target_os = "windows")]
-        let ask = || {
-            // Set-Clipboard does not read stdin on its own: the words must be
-            // piped into it or Windows copies an empty selection.
-            run(
-                "powershell",
-                &[
-                    "-NoProfile",
-                    "-Command",
-                    "[Console]::In.ReadToEnd() | Set-Clipboard",
-                ],
-                Some(words.as_bytes()),
-            )
-        };
+        let ask = || win::write_text(words).then(Vec::<u8>::new);
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let ask = || {
             run(
@@ -233,6 +215,115 @@ impl Clipboard for SystemClipboard {
         };
 
         ask().is_some()
+    }
+}
+
+/// The Windows clipboard through its own API.
+///
+/// The words used to be fetched by starting `powershell` on every paste:
+/// hundreds of milliseconds of cold start for one `Get-Clipboard -Raw` on
+/// a key that must feel instant, and a round trip through a console code
+/// page that could hand back mojibake. The clipboard is a Win32 object, so
+/// this asks the operating system directly.
+///
+/// The text is UTF-16 on the clipboard and folded to LF here: a Windows
+/// clipboard holds CRLF, and a paste into a draft that stripped nothing
+/// would leave a carriage return on every line the row then echoed.
+#[cfg(windows)]
+mod win {
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    /// One attempt at the clipboard. Another process may hold it open for a
+    /// few milliseconds while it copies, so a single refusal is retried a
+    /// handful of times before the clipboard is called empty.
+    fn open() -> bool {
+        for _ in 0..10 {
+            // SAFETY: the clipboard is opened for this thread and closed by
+            // the caller; a null owner window asks for the whole clipboard.
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The words the clipboard holds, or `None` when it holds none or another
+    /// program will not let go of it.
+    pub fn read_text() -> Option<Vec<u8>> {
+        if !open() {
+            return None;
+        }
+        // SAFETY: read under the open clipboard and copied out before the
+        // handle is closed, so the clipboard's own bytes are never kept.
+        let bytes = unsafe {
+            let handle: HANDLE = GetClipboardData(CF_UNICODETEXT as u32);
+            if handle.is_null() {
+                None
+            } else {
+                let pointer = GlobalLock(handle) as *const u16;
+                if pointer.is_null() {
+                    None
+                } else {
+                    let units = GlobalSize(handle) / size_of::<u16>();
+                    let slice = std::slice::from_raw_parts(pointer, units);
+                    let end = slice.iter().position(|&unit| unit == 0).unwrap_or(units);
+                    let words = String::from_utf16_lossy(&slice[..end]);
+                    GlobalUnlock(handle);
+                    Some(fold_breaks(&words).into_bytes())
+                }
+            }
+        };
+        // SAFETY: closes the clipboard this call opened.
+        unsafe { CloseClipboard() };
+        bytes.filter(|bytes| !bytes.is_empty())
+    }
+
+    /// A Windows clipboard holds CRLF; a draft takes LF. Folding here is what
+    /// keeps a pasted line from carrying a carriage return the row would echo.
+    pub(super) fn fold_breaks(text: &str) -> String {
+        text.replace("\r\n", "\n")
+    }
+
+    /// Put words onto the clipboard. The system takes ownership of the
+    /// allocated block, so it is freed only when the clipboard refuses it.
+    pub fn write_text(words: &str) -> bool {
+        let wide: Vec<u16> = words.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * size_of::<u16>();
+        // SAFETY: a moveable block is what SetClipboardData requires; it is
+        // handed to the system below and freed only on a refusal.
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if handle.is_null() {
+                return false;
+            }
+            let pointer = GlobalLock(handle) as *mut u16;
+            if pointer.is_null() {
+                GlobalFree(handle);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer, wide.len());
+            GlobalUnlock(handle);
+            if !open() {
+                GlobalFree(handle);
+                return false;
+            }
+            EmptyClipboard();
+            let stored = SetClipboardData(CF_UNICODETEXT as u32, handle);
+            CloseClipboard();
+            if stored.is_null() {
+                GlobalFree(handle);
+                return false;
+            }
+            true
+        }
     }
 }
 
@@ -399,6 +490,13 @@ mod tests {
         );
         assert_eq!(super::words(b"   ".to_vec()).as_deref(), Some("   "));
         assert_eq!(super::words(Vec::new()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_a_clipboard_holding_crlf_when_folded_then_every_line_is_a_line_feed() {
+        assert_eq!(super::win::fold_breaks("one\r\ntwo\r\n"), "one\ntwo\n");
+        assert_eq!(super::win::fold_breaks("one\ntwo"), "one\ntwo");
     }
 
     #[test]
